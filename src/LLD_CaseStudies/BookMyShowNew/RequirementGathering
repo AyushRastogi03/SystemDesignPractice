@@ -1,0 +1,468 @@
+BOOKMYSHOW - LOW LEVEL DESIGN
+=============================
+
+Contents
+  1. Requirements
+  2. Design at a glance
+  3. How to present it in 45 minutes
+  4. Interview questions and answers
+       A. Clarifying questions      F. Cancellation and refund
+       B. Domain modelling          G. Design patterns and SOLID
+       C. Concurrency               H. Database and API
+       D. Seat lock                 I. Scale and availability
+       E. Booking and payment       J. Extensions, testing, operations
+  5. What the code does NOT do
+  6. Rapid revision
+
+
+====================================================================
+1. REQUIREMENTS
+====================================================================
+
+Functional
+1. Cities -> theatres -> screens -> seats (SILVER / GOLD / PLATINUM, priced per category).
+2. A show = one movie + one screen + start/end time + its own seat availability.
+3. User views available/booked seats and selects several.
+4. Selected seats are locked for 5 minutes.
+5. Payment success confirms the booking; failure or expiry releases the seats.
+6. Booking history; cancellation and refund rules.
+7. Payment by UPI / credit card / debit card, status maintained.
+8. Email / SMS on confirmation, payment failure and cancellation.
+
+Non functional
+- Concurrency : no double booking of a seat for a show.
+- Consistency : a confirmed booking always has valid seats and a successful payment.
+- Reliability : a payment failure never produces a wrong booking.
+- Scalability : high traffic on popular releases.
+- Availability: browsing keeps working.
+- Performance : seat availability is fast.
+
+
+====================================================================
+2. DESIGN AT A GLANCE
+====================================================================
+
+Relationships
+  City    1 --  * Theatre
+  Theatre 1 *-- * Screen            (composition)
+  Screen  1 *-- * Seat              (composition)
+  Screen  1 --  * Show  * -- 1 Movie
+  Show    1 *-- * ShowSeat * -- 1 Seat
+  Booking * --  1 Show
+  Booking * --  1 User
+  Booking 1 --  1..* ShowSeat       (reference, not ownership)
+  Booking 1 --  * Payment           (payment holds bookingId; one attempt in the current flow)
+
+Classes
+  models  : User, City, Theatre, Screen, Seat, Movie, Show, ShowSeat, Booking, Payment
+  Service : CatalogService, BookingService, PaymentService, MaintenanceScheduler
+            SeatLockProvider -> InMemorySeatLockProvider
+            PaymentStrategy -> SimulatedPayment -> Upi / CreditCard / DebitCard
+            PaymentStrategyFactory
+            CancellationPolicy -> TimeBasedCancellationPolicy
+            BookingObserver -> NotificationService -> Email / Sms channel
+
+State machines
+  ShowSeat : AVAILABLE -> LOCKED -> BOOKED
+             LOCKED -> AVAILABLE (failure, expiry)    BOOKED -> AVAILABLE (cancel)
+  Booking  : PENDING -> CONFIRMED -> CANCELLED
+             PENDING -> FAILED | EXPIRED
+  Payment  : PENDING -> SUCCESS -> REFUND_PENDING -> REFUNDED
+             PENDING -> FAILED (-> SUCCESS if the gateway reports it late, then refunded)
+
+Booking flow
+  1. createBooking : validate -> tryLock all seats (atomic) -> booking PENDING
+  2. pay           : save payment PENDING -> call gateway (no lock held)
+  3. result        : SUCCESS + lock still mine -> seats BOOKED, booking CONFIRMED
+                     SUCCESS + lock gone       -> refund
+                     FAILED                    -> release seats, booking FAILED
+                     unknown                   -> stays PENDING, reconciliation asks the gateway
+  4. notify observers
+
+
+====================================================================
+3. HOW TO PRESENT IT IN 45 MINUTES
+====================================================================
+  0-5   Clarify requirements and state assumptions.
+  5-15  Entities and relationships. Say early: "Seat is physical, ShowSeat is per show."
+  15-30 Booking flow and concurrency (this is where SDE3 is judged).
+  30-38 Failure cases: expiry, payment timeout, crash, duplicate webhook, refund.
+  38-45 Extensibility (patterns) and how it scales beyond one JVM.
+
+
+====================================================================
+4. INTERVIEW QUESTIONS AND ANSWERS
+====================================================================
+
+--------------------------------------------------------------------
+A. CLARIFYING QUESTIONS (you ask these first)
+--------------------------------------------------------------------
+A1. How long is a seat held?
+    Assumed: 5 minutes, fixed from selection. It is not extended when payment starts.
+A2. Can a user book part of the selected seats if some are gone?
+    Assumed: no. All or nothing, because friends want to sit together.
+A3. Can payment be retried after a failure?
+    Assumed: no. The requirement says failure releases the lock, so the user books again.
+A4. What are the cancellation rules?
+    Assumed: 24h or more before the show 100%, 2h or more 50%, later not allowed.
+A5. Can one booking be partly cancelled?
+    Assumed: no.
+A6. Is price per category fixed per screen or per show?
+    Assumed: per show, so a Friday night show can cost more.
+A7. Single country / time zone?
+    Assumed: yes.
+
+--------------------------------------------------------------------
+B. DOMAIN MODELLING
+--------------------------------------------------------------------
+B1. Why a separate ShowSeat instead of a status on Seat?
+    Seat is physical (A1 on Screen 1). Availability and price belong to A1 *for one show*.
+    A1 can be booked at 10 AM and free at 2 PM. A status on Seat cannot express that.
+
+B2. What is the relationship between Show, Screen and Movie?
+    A show has exactly one movie and one screen. A screen has many shows over time,
+    and a movie has many shows. A screen does not "have" a movie.
+
+B3. What should Booking store?
+    user, show, list of ShowSeat, total, status, createdAt, expiresAt.
+    Not movie or screen: they come from the show. Duplicates can disagree.
+    Not a seat count: a count cannot say which seats are taken.
+
+B4. Why store totalAmount if it can be computed from the seats?
+    It is a historical fact: what the user agreed to pay. Prices may change later.
+
+B5. Composition vs aggregation here?
+    Theatre-Screen and Screen-Seat are composition: the part has no life without the whole.
+    Booking-ShowSeat is a plain reference: cancelling a booking does not destroy the seat.
+
+B6. A theatre removes a screen. What about old bookings?
+    Never hard delete. Mark the screen inactive (soft delete); history keeps pointing at it.
+    Composition in the object model does not mean cascading delete of financial records.
+
+B7. Does City need a Map of theatres?
+    A map is an implementation detail for lookup. The domain relationship is just 1..*.
+
+B8. Where does price live and why?
+    Show takes a price per SeatCategory and copies it into each ShowSeat. So pricing can
+    differ per show and later price changes do not alter existing ShowSeats.
+
+B9. Why is Payment separate from Booking?
+    Different lifecycle (a refund happens after cancellation), different owner
+    (PaymentService) and possibly several attempts per booking.
+
+B10. How do you stop two shows overlapping on one screen?
+    CatalogService.scheduleShow checks newStart < otherEnd AND otherStart < newEnd, and
+    does check + add inside ConcurrentHashMap.compute, so it is atomic per screen.
+
+B11. Why BigDecimal for money?
+    double cannot represent decimal fractions exactly (0.1 + 0.2 != 0.3).
+
+--------------------------------------------------------------------
+C. CONCURRENCY
+--------------------------------------------------------------------
+C1. Two users select A1 at the same instant. How does only one get it?
+    "Check available" and "mark locked" run in one critical section:
+    InMemorySeatLockProvider.tryLock is synchronized on a per-show monitor.
+    The second thread enters later, sees LOCKED and gets SeatUnavailableException.
+
+C2. Isn't ConcurrentHashMap enough?
+    No. It makes single map operations safe. Check-then-act across several seats is a
+    compound operation and needs its own atomicity.
+
+C3. What do you lock on: service, show or seat?
+    Service : correct but every show waits for every other. Poor throughput.
+    Show    : chosen. Shows are independent; the critical section is a few memory
+              writes; multi-seat is trivially all or nothing; no deadlock.
+    Seat    : more parallelism inside one show, but must lock seats in a fixed order
+              (sorted seatId) and roll back on partial failure. Use if one show is a
+              proven hotspot.
+
+C4. User A wants [A1, A2], A2 is taken. What happens to A1?
+    Nothing. All seats are checked first, then all are written, in the same section.
+
+C5. A asks [A1, A2] and B asks [A2, A1]. Problem?
+    With per-seat locks: A holds A1 and waits for A2, B holds A2 and waits for A1 = deadlock.
+    Fix: always acquire in sorted order (or tryLock with timeout and release all).
+    With one lock per show it cannot happen.
+
+C6. synchronized or ReentrantLock?
+    synchronized is enough here: short section, no I/O. ReentrantLock when you need
+    tryLock with timeout, interruptible waiting or fairness.
+
+C7. Why not optimistic locking in memory (CAS on each seat)?
+    Possible with AtomicReference per ShowSeat, but several seats then need rollback
+    logic. More code and subtler bugs for little gain.
+
+C8. Payment callback and the expiry sweeper run at the same time. What happens?
+    Both enter synchronized(booking), so one goes first. Sweeper first: booking EXPIRED,
+    the success is refunded. Callback first: CONFIRMED, sweeper skips it.
+    Seat level is also safe: confirm checks owner and expiry under the show lock.
+
+C9. User double-clicks Pay.
+    pay() checks for a PENDING payment inside synchronized(booking), so only one is created.
+
+C10. What is your lock order?
+    booking -> show. Never the reverse. A fixed order means no deadlock.
+
+C11. Do you hold a lock while calling the gateway?
+    No. A slow gateway would freeze the booking. The state is saved as PENDING, the lock
+    is released, and the result is applied later under the lock again.
+
+C12. Now run 3 application instances. What breaks?
+    synchronized and the in-memory maps are per JVM, so two instances can both give away
+    A1. The shared store must enforce it. Options:
+    (a) Database conditional update (preferred, source of truth) - see H3.
+    (b) SELECT ... FOR UPDATE on the show_seat rows, ordered by seat id.
+    (c) Optimistic locking with a version column; retry or fail on conflict.
+    (d) Redis SET key value NX PX 300000 as a fast pre-filter (multi seat needs a Lua
+        script). Redis can lose locks on failover, so the DB must still check.
+    In the code only the SeatLockProvider implementation and the repositories change.
+
+C13. Optimistic or pessimistic locking?
+    Optimistic: good when conflicts are rare. Pessimistic: good for a hot show where
+    conflicts are common and retries would pile up. A single conditional UPDATE is often
+    the simplest: the database serialises writers on the row.
+
+C14. Would sticky routing by showId solve it without DB locks?
+    It reduces contention but is not a guarantee: during rebalancing two nodes can both
+    think they own a show.
+
+--------------------------------------------------------------------
+D. SEAT LOCK
+--------------------------------------------------------------------
+D1. What does a lock need?
+    Owner (bookingId) and expiry time, plus the status. See ShowSeat.
+
+D2. User closes the app. Who releases the seat?
+    Two mechanisms:
+    - Lazy expiry (correctness): statusAt(now) treats an expired lock as AVAILABLE.
+    - Sweeper (housekeeping): MaintenanceScheduler marks the booking EXPIRED.
+    Correctness never depends on the sweeper running on time.
+
+D3. Why not a Timer / thread per lock?
+    Millions of timers, all lost on restart. A stored expiry timestamp survives restarts.
+
+D4. Can an expired lock confirm a booking?
+    No. confirm() requires status LOCKED, same bookingId and not expired.
+
+D5. Why check the owner when releasing?
+    User 1's lock expires, user 2 locks the seat, then user 1's late failure arrives.
+    Without the owner check user 1 would free user 2's seat.
+
+D6. Why inject a Clock?
+    To test 5-minute expiry instantly (the demo does this). With several servers use the
+    database time (now()) so that clock drift does not matter.
+
+D7. A separate SeatLock class?
+    Here the lock is 1:1 with a ShowSeat, so two fields are enough. A SeatLock entity or
+    Redis key makes sense if locks live in a different store from seats.
+
+D8. Can someone lock all seats and never pay?
+    Limit seats per booking, limit active holds per user, rate limit, CAPTCHA.
+    (Not implemented.)
+
+--------------------------------------------------------------------
+E. BOOKING AND PAYMENT
+--------------------------------------------------------------------
+E1. Payment succeeds at the gateway but the app crashes before confirming. Recovery?
+    1. Save the payment as PENDING with a paymentId BEFORE calling the gateway.
+    2. After restart the gateway webhook, or a reconciliation job that queries by
+       paymentId, reports SUCCESS.
+    3. If the seats are still held by this booking -> confirm. Otherwise -> refund.
+    Refunding straight away is wrong: the user paid and may still get the seats.
+    (In a database, seats + booking + payment are updated in one transaction.)
+
+E2. Gateway call times out. Success or failure?
+    Unknown. Keep it PENDING and ask later. Marking it FAILED could lose the user's money.
+
+E3. The webhook is delivered twice.
+    handlePaymentResult returns early if the payment is already resolved (idempotent).
+
+E4. FAILED is recorded and later SUCCESS arrives.
+    Money was taken, so it is accepted and refunded.
+
+E5. What is an idempotency key?
+    A unique id (our paymentId) sent with each charge and refund so that a retry is
+    recognised by the gateway and not executed twice.
+
+E6. How is a confirmed booking never confirmed again?
+    Booking.move() allows confirm only from PENDING; the payment check returns early.
+
+E7. Success arrives after expiry but the seat is still free. Confirm or refund?
+    The code refunds: "an expired lock cannot confirm". A product could instead try to
+    re-lock the free seats. State it as a trade-off.
+
+E8. The lock expires while the user is on the bank page.
+    The payment is refunded. Alternatives: extend the hold once when payment starts,
+    or set the gateway session timeout shorter than the hold.
+
+E9. Why is SeatUnavailable an exception but a declined card a status?
+    A decline is a normal outcome that must be stored. A lost race means no booking
+    was created at all.
+
+E10. Database commit and "send notification" - how to keep them consistent?
+    Transactional outbox: write the event in the same transaction, a worker publishes it.
+    Consumers must be idempotent because delivery is at least once.
+
+E11. Do you need a Saga / two-phase commit?
+    The gateway cannot join our transaction, so no 2PC. This is a saga: hold -> charge ->
+    confirm, with compensation = release seats / refund.
+
+E12. A notification provider is down. Does the booking fail?
+    No. Observer errors are caught. In production send asynchronously with retries.
+
+--------------------------------------------------------------------
+F. CANCELLATION AND REFUND
+--------------------------------------------------------------------
+F1. Where are the rules?
+    CancellationPolicy interface, so a theatre or offer can have its own.
+F2. Refund call fails.
+    Payment stays REFUND_PENDING; reconciliation retries with the same paymentId.
+F3. Two cancel requests together.
+    synchronized(booking) + "only CONFIRMED can cancel": one wins, one refund.
+F4. Who may cancel?
+    Only the owner (userId check). Real systems take userId from the auth token.
+F5. Order of operations?
+    Mark CANCELLED and REFUND_PENDING, free seats, then call the gateway. A crash after
+    that leaves a record that reconciliation finishes.
+
+--------------------------------------------------------------------
+G. DESIGN PATTERNS AND SOLID
+--------------------------------------------------------------------
+G1. Strategy : PaymentStrategy, CancellationPolicy, SeatLockProvider.
+G2. Factory  : PaymentStrategyFactory picks the strategy for a PaymentMethod.
+G3. Observer : BookingObserver; booking code does not know about email or SMS.
+G4. State    : an enum with guarded transitions is used. Full State classes pay off only
+               when behaviour differs a lot per state; here it would be boilerplate.
+G5. Command  : not used. It would help for queued, retried or audited operations
+               (e.g. a RefundCommand put on a queue).
+G6. Singleton: not used. Services are created once and injected, which is testable.
+G7. Repository: would replace the in-memory maps in the services. (Not implemented.)
+
+G8. Where is SOLID?
+    S: PaymentService handles money, BookingService the lifecycle, CatalogService browsing.
+    O: new payment method = new class + registration. (Also add the enum value.)
+    L: any PaymentStrategy can replace another.
+    I: small interfaces (NotificationChannel has one method).
+    D: BookingService depends on SeatLockProvider, CancellationPolicy, BookingObserver
+       interfaces. PaymentService is still a concrete class.
+
+G9. Add net banking.
+    Add enum NET_BANKING, class NetBankingPayment, register it. Booking flow untouched.
+G10. Add WhatsApp notifications.
+    New NotificationChannel implementation, pass it to NotificationService.
+
+--------------------------------------------------------------------
+H. DATABASE AND API
+--------------------------------------------------------------------
+H1. Main tables
+    city(id, name)
+    theatre(id, city_id, name)
+    screen(id, theatre_id, name, active)
+    seat(id, screen_id, seat_number, category)       UNIQUE(screen_id, seat_number)
+    movie(id, name, language, genre, duration_min)
+    show(id, movie_id, screen_id, start_time, end_time)
+    show_seat(id, show_id, seat_id, price, status, booking_id, lock_expires_at, version)
+                                                     UNIQUE(show_id, seat_id)
+    booking(id, user_id, show_id, status, total, created_at, expires_at)
+    booking_seat(booking_id, show_seat_id, price)    keeps history after cancellation
+    payment(id, booking_id, amount, method, status, refund_amount, gateway_ref)
+
+H2. Indexes
+    show(screen_id, start_time), show(movie_id, start_time),
+    show_seat(show_id, seat_id), booking(user_id, created_at),
+    payment(booking_id), payment(status) for reconciliation.
+
+H3. Atomic seat lock in SQL (PostgreSQL style)
+    BEGIN;
+    UPDATE show_seat
+       SET status = 'LOCKED', booking_id = :bookingId,
+           lock_expires_at = now() + interval '5 minutes'
+     WHERE show_id = :showId AND seat_id IN (:seatIds)
+       AND (status = 'AVAILABLE'
+            OR (status = 'LOCKED' AND lock_expires_at <= now()));
+    -- updated rows must equal the number of seats, otherwise ROLLBACK
+    COMMIT;
+    Two multi-row transactions can still deadlock: lock rows in a fixed order first
+    (SELECT ... ORDER BY seat_id FOR UPDATE) or retry on a deadlock error.
+
+H4. Confirm in SQL (one transaction)
+    UPDATE show_seat SET status = 'BOOKED', lock_expires_at = NULL
+     WHERE booking_id = :id AND status = 'LOCKED' AND lock_expires_at > now();
+    UPDATE booking SET status = 'CONFIRMED' WHERE id = :id AND status = 'PENDING';
+    -- both row counts must match, otherwise ROLLBACK
+
+H5. SQL or NoSQL?
+    Relational for booking and payment (transactions, constraints). A document store or
+    search index is fine for browsing the catalog.
+
+H6. APIs
+    GET    /cities/{cityId}/movies
+    GET    /cities/{cityId}/movies/{movieId}/shows
+    GET    /shows/{showId}/seats
+    POST   /bookings                  {showId, seatIds}        -> 201, or 409 if taken
+    POST   /bookings/{id}/payments    {method}  + Idempotency-Key header
+    POST   /payments/webhook          (verify the gateway signature)
+    DELETE /bookings/{id}
+    GET    /users/me/bookings
+
+--------------------------------------------------------------------
+I. SCALE AND AVAILABILITY
+--------------------------------------------------------------------
+I1. Huge traffic for a new release.
+    Virtual waiting room / queue, rate limiting, stateless app servers, partition booking
+    data by showId (or city), isolate hot shows.
+I2. Fast seat map.
+    Cache per show (e.g. Redis), update on lock/book/release, short TTL. A stale map is
+    acceptable because the write path re-checks in the database.
+I3. Browsing availability.
+    Separate catalog reads from booking writes, cache movies and shows, read replicas,
+    CDN for posters. Booking being down should not stop browsing.
+I4. Consistency vs availability?
+    Booking chooses consistency (better to reject than double book). Browsing chooses
+    availability (slightly stale data is fine).
+I5. Live seat updates to other users.
+    Polling for simplicity; WebSocket or SSE for popular shows.
+I6. Several instances of the sweeper.
+    Make the job idempotent; claim rows with FOR UPDATE SKIP LOCKED or elect a leader.
+
+--------------------------------------------------------------------
+J. EXTENSIONS, TESTING, OPERATIONS
+--------------------------------------------------------------------
+J1. Dynamic / weekend pricing -> PricingStrategy used when ShowSeats are created.
+J2. Coupons and convenience fee -> a price calculator (chain or decorator) before the
+    booking total is fixed; the refund rules must say whether the fee is returned.
+J3. Food add-ons -> booking line items.
+J4. Waitlist for sold-out shows -> observer on seat release.
+J5. "No single empty seat" rule -> a SeatSelectionValidator run inside the lock.
+J6. How do you test double booking?
+    Many threads released together by a CountDownLatch on the same seat; exactly one
+    succeeds (step 2 of the demo).
+J7. What do you monitor?
+    Lock conflict rate, hold-to-confirm conversion, payments stuck PENDING, refunds
+    stuck REFUND_PENDING, p99 of seat map and lock calls.
+
+
+====================================================================
+5. WHAT THE CODE DOES NOT DO (say this before the interviewer does)
+====================================================================
+- Everything is in memory: one JVM, and a restart loses all data. The crash recovery in
+  E1 therefore needs a database; the code shows the flow with a lost gateway response.
+- The gateways are simulated. The "webhook" is a method call with no signature check.
+- A payment that never reached the gateway stays PENDING. A real job would time it out
+  based on the gateway's "not found" answer.
+- Booking history and payment lookup scan all records (a database index in real life).
+- No authentication, seat limit, rate limiting, pagination or time zones.
+- No unit test framework; BookMyShowNewMain is the demo.
+
+
+====================================================================
+6. RAPID REVISION
+====================================================================
+- Seat = physical. ShowSeat = availability and price for one show.
+- Check + lock must be one atomic step. ConcurrentHashMap alone is not enough.
+- Lock = owner + expiry. Expiry is checked on read; the sweeper only cleans up.
+- Save payment PENDING before calling the gateway. Timeout = unknown, not failed.
+- Webhooks repeat and arrive late: handle them idempotently.
+- Lock gone but money taken -> refund. Release only what you own.
+- One JVM: monitor per show. Many instances: database conditional update.

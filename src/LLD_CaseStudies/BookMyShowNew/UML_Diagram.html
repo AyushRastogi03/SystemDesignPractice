@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BookMyShow - UML</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fff; color: #1f2328; font-family: -apple-system, "Segoe UI", sans-serif; }
+  section { margin-bottom: 48px; overflow-x: auto; }
+  pre.mermaid { margin: 0; }
+  #classes pre.mermaid svg { min-width: 1600px; }
+</style>
+</head>
+<body>
+<h1>BookMyShow - UML</h1>
+<p><a href="#flow">Complete flow</a> | <a href="#classes">Class diagram</a></p>
+
+<section id="flow">
+<h2>1. Complete flow (sequence diagram)</h2>
+<pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant C as CatalogService
+    participant B as BookingService
+    participant L as SeatLockProvider
+    participant P as PaymentService
+    participant G as PaymentStrategy (gateway)
+    participant N as NotificationService
+    participant M as MaintenanceScheduler
+
+    Note over U,L: 1. Browse
+    U-&gt;&gt;C: moviesIn(cityId)
+    C--&gt;&gt;U: movies
+    U-&gt;&gt;C: showsFor(cityId, movieId)
+    C--&gt;&gt;U: shows
+    U-&gt;&gt;B: seatMap(show)
+    B-&gt;&gt;L: seatMap(show)
+    L--&gt;&gt;B: AVAILABLE / LOCKED / BOOKED per seat
+    B--&gt;&gt;U: seat map
+
+    Note over U,L: 2. Hold seats for 5 minutes
+    U-&gt;&gt;B: createBooking(user, show, seatIds)
+    B-&gt;&gt;L: tryLock(show, seats, bookingId, expiresAt)
+    alt any seat is taken
+        L--&gt;&gt;B: false, nothing is locked
+        B--&gt;&gt;U: SeatUnavailableException
+    else all seats are free
+        L--&gt;&gt;B: true, seats LOCKED
+        B--&gt;&gt;U: Booking PENDING
+    end
+
+    Note over U,N: 3. Pay
+    U-&gt;&gt;B: pay(bookingId, method)
+    Note over B: booking must be PENDING, not expired,&lt;br/&gt;with no payment already in progress
+    B-&gt;&gt;P: create(bookingId, amount, method)
+    P--&gt;&gt;B: Payment PENDING (saved before charging)
+    B-&gt;&gt;P: charge(payment)
+    P-&gt;&gt;G: pay(paymentId, amount)
+    G--&gt;&gt;P: SUCCESS, FAILED or no answer
+    P--&gt;&gt;B: result
+    B-&gt;&gt;B: handlePaymentResult(paymentId, result)
+
+    alt SUCCESS
+        B-&gt;&gt;L: confirm(show, seats, bookingId)
+        alt lock still held
+            L--&gt;&gt;B: true, seats BOOKED
+            Note over B: Booking CONFIRMED
+            B-&gt;&gt;N: CONFIRMED (email, SMS)
+        else lock expired
+            L--&gt;&gt;B: false
+            B-&gt;&gt;L: release(show, seats, bookingId)
+            Note over B: Booking EXPIRED
+            B-&gt;&gt;P: processRefund(payment)
+            P-&gt;&gt;G: refund(paymentId, amount)
+            B-&gt;&gt;N: EXPIRED_AFTER_PAYMENT
+        end
+    else FAILED
+        B-&gt;&gt;L: release(show, seats, bookingId)
+        Note over B: Booking FAILED
+        B-&gt;&gt;N: PAYMENT_FAILED
+    else no answer
+        Note over B: Booking and Payment stay PENDING
+    end
+    B--&gt;&gt;U: Payment
+
+    Note over B,M: 4. Background recovery (user left, or answer was lost)
+    loop every interval
+        M-&gt;&gt;B: expireStaleBookings()
+        B-&gt;&gt;L: release(seats of expired bookings)
+        M-&gt;&gt;B: reconcilePayments()
+        B-&gt;&gt;P: queryGateway(pending payment)
+        P-&gt;&gt;G: checkStatus(paymentId)
+        G--&gt;&gt;P: status
+        P--&gt;&gt;B: status
+        B-&gt;&gt;B: handlePaymentResult(paymentId, status)
+        B-&gt;&gt;P: processRefund(refunds still pending)
+    end
+
+    Note over U,N: 5. Cancel
+    U-&gt;&gt;B: cancel(userId, bookingId)
+    Note over B: must be the owner and CONFIRMED,&lt;br/&gt;CancellationPolicy decides the refund
+    alt less than 2 hours before the show
+        B--&gt;&gt;U: rejected
+    else allowed
+        Note over B: Booking CANCELLED
+        B-&gt;&gt;L: release(show, seats, bookingId)
+        B-&gt;&gt;P: processRefund(payment)
+        P-&gt;&gt;G: refund(paymentId, refundAmount)
+        B-&gt;&gt;N: CANCELLED
+        B--&gt;&gt;U: refund amount
+    end
+
+    Note over U,B: 6. History
+    U-&gt;&gt;B: history(userId)
+    B--&gt;&gt;U: bookings, newest first
+</pre>
+</section>
+
+<section id="classes">
+<h2>2. Class diagram</h2>
+<p>Filled diamond = composition, hollow diamond = aggregation, arrow = reference,
+hollow triangle = implements (dashed) or extends (solid).</p>
+<pre class="mermaid">
+classDiagram
+    direction LR
+
+    City "1" o-- "*" Theatre
+    Theatre "1" *-- "*" Screen
+    Screen "1" *-- "*" Seat
+    Show "*" --&gt; "1" Movie
+    Show "*" --&gt; "1" Screen
+    Show "1" *-- "*" ShowSeat
+    ShowSeat "*" --&gt; "1" Seat
+    Booking "*" --&gt; "1" User
+    Booking "*" --&gt; "1" Show
+    Booking "1" --&gt; "1..*" ShowSeat
+    Payment "*" --&gt; "1" Booking : bookingId
+
+    CatalogService --&gt; City
+    CatalogService --&gt; Show : schedules
+    BookingService --&gt; Booking : manages
+    BookingService --&gt; SeatLockProvider
+    BookingService --&gt; PaymentService
+    BookingService --&gt; CancellationPolicy
+    BookingService --&gt; BookingObserver : notifies
+    MaintenanceScheduler --&gt; BookingService
+    PaymentService --&gt; Payment : manages
+    PaymentService --&gt; PaymentStrategyFactory
+    PaymentStrategyFactory --&gt; PaymentStrategy
+
+    SeatLockProvider &lt;|.. InMemorySeatLockProvider
+    CancellationPolicy &lt;|.. TimeBasedCancellationPolicy
+    PaymentStrategy &lt;|.. SimulatedPayment
+    SimulatedPayment &lt;|-- UpiPayment
+    SimulatedPayment &lt;|-- CreditCardPayment
+    SimulatedPayment &lt;|-- DebitCardPayment
+    BookingObserver &lt;|.. NotificationService
+    NotificationService --&gt; NotificationChannel
+    NotificationChannel &lt;|.. EmailChannel
+    NotificationChannel &lt;|.. SmsChannel
+
+    class Seat {
+        seatNumber
+        SeatCategory category
+    }
+    class Show {
+        startTime
+        endTime
+    }
+    class ShowSeat {
+        price
+        ShowSeatStatus status
+        bookingId
+        lockExpiresAt
+        +statusAt(now)
+    }
+    class Booking {
+        totalAmount
+        BookingStatus status
+        expiresAt
+        +confirm()
+        +fail()
+        +expire()
+        +cancel()
+    }
+    class Payment {
+        amount
+        PaymentMethod method
+        PaymentStatus status
+        refundAmount
+    }
+    class SeatLockProvider {
+        &lt;&lt;interface&gt;&gt;
+        +tryLock()
+        +confirm()
+        +release()
+        +seatMap()
+    }
+    class BookingService {
+        +createBooking()
+        +pay()
+        +handlePaymentResult()
+        +cancel()
+        +history()
+        +expireStaleBookings()
+        +reconcilePayments()
+    }
+    class PaymentStrategy {
+        &lt;&lt;interface&gt;&gt;
+        +pay()
+        +checkStatus()
+        +refund()
+    }
+    class CancellationPolicy {
+        &lt;&lt;interface&gt;&gt;
+        +refundFor()
+    }
+    class BookingObserver {
+        &lt;&lt;interface&gt;&gt;
+        +onEvent()
+    }
+    class NotificationChannel {
+        &lt;&lt;interface&gt;&gt;
+        +send()
+    }
+</pre>
+</section>
+
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({ startOnLoad: true, sequence: { useMaxWidth: false }, class: { useMaxWidth: false } });
+</script>
+</body>
+</html>
