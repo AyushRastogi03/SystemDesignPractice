@@ -9,11 +9,14 @@
   section { margin-bottom: 48px; overflow-x: auto; }
   pre.mermaid { margin: 0; }
   #classes pre.mermaid svg { min-width: 1600px; }
+  table.pt { border-collapse: collapse; margin: 12px 0; }
+  table.pt th, table.pt td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; vertical-align: top; }
+  table.pt th { background: #f6f8fa; }
 </style>
 </head>
 <body>
 <h1>BookMyShow - UML</h1>
-<p><a href="#flow">Complete flow</a> | <a href="#classes">Class diagram</a></p>
+<p><a href="#flow">Complete flow</a> | <a href="#classes">Class diagram</a> | <a href="#patterns">Design patterns</a></p>
 
 <section id="flow">
 <h2>1. Complete flow (sequence diagram)</h2>
@@ -227,6 +230,73 @@ classDiagram
 </pre>
 </section>
 
+<section id="patterns">
+<h2>3. Design patterns used</h2>
+<p>This design uses the most patterns of all the case studies, because it has real extension points: several payment methods, refund rules, notification channels and a lock store that may move to Redis.</p>
+<table class="pt"><tr><th>Pattern</th><th>Where in the code</th><th>Why it is there</th></tr>
+<tr><td><b>Strategy (payment)</b></td><td><code>PaymentStrategy</code> with <code>UpiPayment</code>, <code>CreditCardPayment</code>, <code>DebitCardPayment</code></td><td>Each method pays, checks status and refunds in its own class but is used in exactly the same way.</td></tr>
+<tr><td><b>Factory (registry style)</b></td><td><code>PaymentStrategyFactory</code></td><td>Built from a list of strategies and looked up by <code>PaymentMethod</code>. A new method is registered here with no change to the booking flow.</td></tr>
+<tr><td><b>Template Method (light)</b></td><td><code>SimulatedPayment</code> (base of the three payment classes)</td><td>Fixed flow: remember each <code>paymentId</code> so a retry never charges twice. The hook <code>outcome()</code> is overridden by the demo to simulate a declined card.</td></tr>
+<tr><td><b>Strategy (refund rules)</b></td><td><code>CancellationPolicy</code> with <code>TimeBasedCancellationPolicy</code></td><td>Refund rules can differ per theatre or offer. Plug in another policy without editing <code>BookingService</code>.</td></tr>
+<tr><td><b>Strategy (pluggable provider)</b></td><td><code>SeatLockProvider</code> with <code>InMemorySeatLockProvider</code></td><td>The only place that changes seat state. Swap for a database or Redis version to run several app instances.</td></tr>
+<tr><td><b>Observer</b></td><td><code>BookingObserver</code> with <code>NotificationService</code></td><td><code>BookingService</code> publishes events (CONFIRMED, PAYMENT_FAILED, CANCELLED, EXPIRED_AFTER_PAYMENT) and does not know who listens. One failing observer cannot undo a booking.</td></tr>
+<tr><td><b>Strategy (channels)</b></td><td><code>NotificationChannel</code> with <code>EmailChannel</code>, <code>SmsChannel</code></td><td><code>NotificationService</code> sends the same message on every channel. WhatsApp later is one new class added to the list.</td></tr>
+<tr><td><b>Facade</b></td><td><code>BookingService</code> (booking flow) and <code>CatalogService</code> (browsing)</td><td>The outside world calls these. They coordinate lock, payment, policy and observers.</td></tr>
+<tr><td><b>State (enum based)</b></td><td><code>Booking</code> with <code>BookingStatus</code></td><td>PENDING to CONFIRMED to CANCELLED, or PENDING to FAILED or EXPIRED. Transitions happen only inside <code>synchronized(booking)</code>.</td></tr>
+</table>
+<p>How the pieces connect:</p>
+<pre class="mermaid">
+classDiagram
+    direction LR
+    class BookingService {
+        &lt;&lt;facade&gt;&gt;
+    }
+    class PaymentStrategyFactory
+    class PaymentStrategy {
+        &lt;&lt;interface&gt;&gt;
+    }
+    class SimulatedPayment {
+        &lt;&lt;abstract&gt;&gt;
+    }
+    class UpiPayment
+    class CreditCardPayment
+    class DebitCardPayment
+    class CancellationPolicy {
+        &lt;&lt;interface&gt;&gt;
+    }
+    class TimeBasedCancellationPolicy
+    class SeatLockProvider {
+        &lt;&lt;interface&gt;&gt;
+    }
+    class InMemorySeatLockProvider
+    class BookingObserver {
+        &lt;&lt;interface&gt;&gt;
+    }
+    class NotificationService
+    class NotificationChannel {
+        &lt;&lt;interface&gt;&gt;
+    }
+    class EmailChannel
+    class SmsChannel
+    BookingService --&gt; PaymentStrategyFactory : pick payment
+    PaymentStrategyFactory --&gt; PaymentStrategy : returns
+    PaymentStrategy &lt;|.. SimulatedPayment
+    SimulatedPayment &lt;|-- UpiPayment
+    SimulatedPayment &lt;|-- CreditCardPayment
+    SimulatedPayment &lt;|-- DebitCardPayment
+    BookingService --&gt; CancellationPolicy : refund amount
+    CancellationPolicy &lt;|.. TimeBasedCancellationPolicy
+    BookingService --&gt; SeatLockProvider : hold / confirm / release
+    SeatLockProvider &lt;|.. InMemorySeatLockProvider
+    BookingService --&gt; BookingObserver : publishes events
+    BookingObserver &lt;|.. NotificationService
+    NotificationService --&gt; NotificationChannel : sends on each
+    NotificationChannel &lt;|.. EmailChannel
+    NotificationChannel &lt;|.. SmsChannel
+</pre>
+<p><b>Other ideas used (not named patterns):</b></p><ul><li>**Idempotency key:** <code>paymentId</code> is sent with every payment, refund and status check, so a retry is safe.</li><li>**Per-show locking:** <code>InMemorySeatLockProvider</code> locks one show at a time, so two shows never wait for each other.</li><li>**Lock with expiry:** a seat is held for 5 minutes, then <code>MaintenanceScheduler</code> (a background job) expires abandoned bookings and reconciles unanswered payments.</li><li>**Injected <code>Clock</code>:** time is passed in, so the demo and tests can move time forward.</li></ul>
+<p><b>Deliberately not used:</b></p><ul><li>**Singleton:** services are created once in <code>BookMyShowNewMain</code> and passed in.</li><li>**Builder:** constructors validate their input and are short enough.</li><li>**State as classes:** an enum plus a lock is enough for five booking states.</li></ul>
+</section>
 <script type="module">
   import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
   mermaid.initialize({ startOnLoad: true, sequence: { useMaxWidth: false }, class: { useMaxWidth: false } });

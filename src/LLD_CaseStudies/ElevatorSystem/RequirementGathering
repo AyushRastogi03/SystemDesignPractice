@@ -1,0 +1,382 @@
+ELEVATOR SYSTEM - LOW LEVEL DESIGN
+==================================
+
+Contents
+  1. Problem statement
+  2. Clarifying questions and assumptions
+  3. Requirements (functional, non functional, out of scope)
+  4. Identify entities (classes, enums, interfaces)
+  5. Relationships
+  6. State machines
+  7. Core flows
+  8. Algorithms: choosing an elevator, LOOK, SCAN
+  9. Design patterns and SOLID
+  10. How to present it in 45 minutes
+  11. Interview questions and answers
+  12. What the code does NOT do
+  13. Rapid revision
+
+
+====================================================================
+1. PROBLEM STATEMENT
+====================================================================
+Design the software for the elevators of one building.
+People press a button on a floor (hall button: UP or DOWN) or a floor number
+inside an elevator. The system decides which elevator comes and in which
+order each elevator visits its floors.
+
+
+====================================================================
+2. CLARIFYING QUESTIONS (ask these first) AND OUR ASSUMPTIONS
+====================================================================
+Q1. How many buildings, floors, elevators?
+    Assumed: one building, floors numbered from 0 (ground), several elevators
+    (the demo uses 10 floors and 2 elevators). Every elevator serves every floor.
+Q2. What buttons exist?
+    Assumed: hall button (UP / DOWN) on each floor, and floor buttons inside each elevator.
+Q3. Is there a weight or person limit?
+    Assumed: no. (Extension: add capacity to Elevator.)
+Q4. Real time or simulated time?
+    Assumed: simulated. One tick = the elevator either stops, moves one floor or turns around.
+Q5. What happens at a stop?
+    Assumed: the door opens and closes. Door obstruction and timers are not modelled.
+Q6. Any priority (fire mode, VIP, service lift)?
+    Assumed: no. (Extension: add an EMERGENCY status.)
+Q7. Can an elevator be taken out of service?
+    Assumed: yes, but only when it has no pending stops.
+Q8. Which scheduling algorithm?
+    Assumed: pluggable. Default is LOOK. SCAN is also implemented.
+Q9. Many threads pressing buttons at once?
+    Assumed: no, the code is single threaded. Section 11 explains how to extend it.
+Q10. Starting state?
+    Assumed: every elevator is IDLE on some floor with its door CLOSED.
+
+
+====================================================================
+3. REQUIREMENTS
+====================================================================
+
+Functional
+1.  A building has several floors and several elevators.
+2.  A person on a floor presses UP or DOWN (hall request, EXTERNAL).
+3.  A person inside an elevator presses a floor number (car request, INTERNAL).
+4.  The system chooses ONE elevator for each hall request.
+5.  Each elevator keeps its own list of floors to stop at.
+6.  An elevator moves one floor at a time, stops at requested floors,
+    opens and closes its door, and turns around when told to.
+7.  The elevator direction is UP, DOWN or IDLE (nothing to do).
+8.  A hall request is served only when the elevator is going the same way
+    (a person who pressed DOWN is not picked up by an elevator passing on its way UP).
+9.  Pressing the same floor twice does not create two stops.
+10. Requests for a floor that does not exist are rejected.
+11. An elevator can go into MAINTENANCE (only when it has no pending stops).
+    A lift under maintenance gets no new requests and is never chosen for a hall request.
+12. The rule for choosing an elevator can be changed without touching the rest.
+13. The rule for turning around (LOOK or SCAN) can be changed without touching the rest.
+
+Non functional
+- Extensibility : new selection or movement algorithm = one new class.
+- Readability   : small classes, each with one job.
+- Correctness   : every accepted request is eventually served, no elevator gets stuck.
+- Consistency   : an elevator is never IDLE with pending stops, never moving with its door open.
+- Performance   : deciding the next action is O(number of pending stops).
+- Concurrency   : NOT handled in the code (see section 11, Q14).
+
+Out of scope (future)
+- Weight / person limit, emergency and fire mode, door obstruction, VIP or service lifts,
+  destination dispatch (choose the floor in the lobby), energy saving, usage statistics,
+  separate elevator groups for low and high floors.
+
+
+====================================================================
+4. IDENTIFY ENTITIES
+====================================================================
+Nouns in the requirements become classes. Words with a fixed set of values become enums.
+Rules or algorithms that can change become interfaces.
+
+Enums
+  Direction      : UP, DOWN, IDLE
+  ElevatorStatus : IDLE, MOVING, STOPPED, MAINTENANCE
+  DoorStatus     : OPEN, CLOSED
+  RequestType    : EXTERNAL (hall button), INTERNAL (button inside the elevator)
+
+Models (data only)
+  Building         floors, elevators, hasFloor()
+  Floor            floorNumber
+  Elevator         id, currentFloor, direction, status, door
+  Door             status, open(), close()
+  ElevatorRequest  floor, direction, type
+
+Services (behaviour)
+  ElevatorScheduler    one per building. Receives button presses, picks the elevator.
+  ElevatorController   one per elevator. Keeps its stops, moves the elevator.
+
+Interfaces (things that can change) and their implementations
+  ElevatorSelectionStrategy  -> NearestElevatorStrategy      (WHICH elevator comes)
+  ElevatorMovementStrategy   -> LookMovementStrategy         (WHEN to turn around)
+                             -> ScanMovementStrategy
+
+Client
+  ElevatorSystemMain  builds the building, scheduler and presses buttons.
+
+Why these splits
+  Elevator vs ElevatorController : Elevator is only state (where am I, which way, door).
+                                   The controller is the brain that changes that state.
+  Scheduler vs Controller        : the scheduler sees ALL elevators (global decision),
+                                   a controller sees ONE elevator (local decision).
+  Two strategies                 : "which elevator" and "what order" are different problems
+                                   and change independently.
+
+
+====================================================================
+5. RELATIONSHIPS
+====================================================================
+  Building            1 *-- 1..*  Floor                (a floor cannot exist without its building)
+  Building            1 o-- 1..*  Elevator             (elevators are created outside and passed in)
+  Elevator            1 *-- 1     Door                 (composition)
+  ElevatorScheduler   1 *-- 1..*  ElevatorController   (it creates one controller per elevator)
+  ElevatorScheduler   1 --> 1     Building
+  ElevatorScheduler   1 --> 1     ElevatorSelectionStrategy
+  ElevatorController  1 --> 1     Elevator             (drives it)
+  ElevatorController  1 --> 1     ElevatorMovementStrategy
+  ElevatorScheduler   ..>         ElevatorRequest      (creates it from a button press)
+  ElevatorController  ..>         ElevatorRequest      (receives it)
+
+
+====================================================================
+6. STATE MACHINES
+====================================================================
+
+ElevatorStatus
+  IDLE        -> MOVING       a stop exists on another floor and the elevator moves
+  IDLE        -> IDLE         the only request is on the current floor (door opens and closes)
+  MOVING      -> STOPPED      arrives at a stop and more stops remain
+  MOVING      -> IDLE         arrives at the last stop
+  STOPPED     -> MOVING       leaves for the next stop
+  STOPPED     -> IDLE         last stop served
+  IDLE        -> MAINTENANCE  startMaintenance(), only if no pending stops
+  MAINTENANCE -> IDLE         endMaintenance()
+
+Direction
+  IDLE -> UP / DOWN   the first request arrives (towards that floor)
+  UP   -> DOWN        nothing more to do upwards, turn around
+  DOWN -> UP          nothing more to do downwards, turn around
+  UP / DOWN -> IDLE   the last stop was served
+
+Door
+  CLOSED -> OPEN -> CLOSED   (inside one tick, at every stop)
+
+
+====================================================================
+7. CORE FLOWS
+====================================================================
+
+Flow A - hall button (someone on floor 3 presses UP)
+  1. scheduler.requestElevator(3, UP)
+  2. Scheduler checks that floor 3 exists, builds an ElevatorRequest (EXTERNAL).
+  3. SelectionStrategy picks an elevator.
+  4. That elevator's controller puts 3 into upStops.
+  5. If the elevator was IDLE, it takes a direction towards floor 3.
+  6. Returns the elevator id. NOTHING HAS MOVED YET.
+
+Flow B - floor button inside elevator 1 (someone presses 8)
+  1. scheduler.selectFloor(1, 8)
+  2. Scheduler checks the floor and finds the controller of elevator 1.
+  3. Controller compares 8 with the current floor:
+       above -> upStops, below -> downStops, same floor -> the direction it is facing.
+
+Flow C - time passes (scheduler.step(), or runUntilIdle() which repeats step())
+  Every controller does exactly ONE of three things:
+    a. The current floor is a stop for the current direction  -> STOP (door opens, closes).
+    b. Else the movement strategy says "keep going"           -> MOVE one floor.
+    c. Else                                                   -> TURN AROUND.
+  When the last stop is served the elevator becomes IDLE.
+
+Flow D - maintenance
+  startMaintenance(id) is refused if the elevator still has stops.
+  While in MAINTENANCE the elevator is skipped by the selection strategy,
+  and addRequest() on it throws an exception.
+
+
+====================================================================
+8. ALGORITHMS
+====================================================================
+
+8.1 Which elevator answers a hall call? (NearestElevatorStrategy)
+  1. Ignore elevators in MAINTENANCE.
+  2. Keep the elevators that are IDLE, or going the same way as the request and not
+     yet past the floor ("free or coming").
+  3. If there are any, pick the nearest of them.
+  4. Otherwise pick the nearest working elevator.
+
+  Why not simply the nearest? An elevator 1 floor away but going the opposite way
+  would first finish its trip, so it may be slower than an idle one 3 floors away.
+
+8.2 In what order does one elevator visit floors?
+  Two sets per elevator:
+    upStops   floors to stop at while going UP
+    downStops floors to stop at while going DOWN
+  A hall UP request goes to upStops, a hall DOWN request to downStops.
+  A car request goes to upStops if the floor is above, downStops if below.
+  Why two sets: the person at floor 6 who pressed DOWN wants to go down, so we pick
+  them up on the way down, not when we pass floor 6 going up.
+
+8.3 LOOK (default)
+  Keep going while there is a requested floor ahead. Turn around when there is none.
+
+8.4 SCAN
+  Keep going until the top (or bottom) floor of the building, then turn around.
+  If nothing is pending the elevator simply stops where it is.
+
+8.5 Example: elevator on floor 3, stops at 6 and 1, building has floors 0 to 9
+  LOOK : 3 -> 6 (stop) -> 1 (stop)          = 3 + 5 =  8 floors
+  SCAN : 3 -> 6 (stop) -> 9 -> 1 (stop)     = 6 + 8 = 14 floors
+  LOOK wastes less travel. SCAN gives a predictable, regular sweep
+  (the time between visits to any floor is bounded) and is simpler to reason about.
+
+Other algorithms (not implemented, good to name)
+  FCFS (serve in arrival order)  : simple but zig-zags and wastes travel.
+  SSTF / nearest-first           : short trips, but far floors can starve.
+  C-SCAN                         : sweep up only, then jump back to the bottom.
+  Destination dispatch           : group people going to the same floors.
+
+
+====================================================================
+9. DESIGN PATTERNS AND SOLID
+====================================================================
+Strategy   ElevatorSelectionStrategy and ElevatorMovementStrategy: swap the algorithm
+           by passing a different object to the scheduler.
+SRP        Elevator = state. Controller = movement. Scheduler = routing.
+           Strategies = one decision each.
+OCP        New algorithm = new class. Controller and scheduler are not edited.
+LSP        Look and Scan can be used wherever ElevatorMovementStrategy is expected.
+DIP        Scheduler and controller depend on the interfaces, not on Nearest / Look / Scan.
+Factory    Not used. Make one if the algorithm must be chosen from configuration.
+Observer   Not used. Add one if a display panel must react to floor changes.
+
+
+====================================================================
+10. HOW TO PRESENT IT IN 45 MINUTES
+====================================================================
+  0-5   Clarify and state assumptions (section 2).
+  5-12  Entities and relationships. Say early: "Elevator holds state, the controller moves it."
+  12-25 Walk through hall request and floor button flows (section 7).
+  25-35 The two stop lists, LOOK vs SCAN, with the 3 -> 6 -> 1 example.
+  35-42 Strategies and extensibility.
+  42-45 Limits and concurrency (sections 11 and 12).
+
+
+====================================================================
+11. INTERVIEW QUESTIONS AND ANSWERS
+====================================================================
+
+Q1. Why is Direction an enum and not a class?
+    It has a fixed set of values and no behaviour.
+
+Q2. Why a separate ElevatorController? Why not put move() inside Elevator?
+    The Elevator is a plain data object. How it moves depends on an algorithm that
+    can change, and that algorithm needs the pending stops, which are not a property
+    of the metal box. One controller per elevator keeps each lift independent.
+
+Q3. Why does the scheduler not move the elevators itself?
+    It only routes requests (global view). Each controller decides its own movement
+    (local view). That keeps both classes small.
+
+Q4. Why two sets (upStops, downStops) and not one queue?
+    A queue (first come first served) makes the elevator zig-zag.
+    One set cannot tell whether a person at floor 6 wants to go up or down.
+
+Q5. Why a Set and not a List?
+    Pressing the same button twice must not create two stops.
+
+Q6. What if two people press different directions on the same floor?
+    The floor is in both sets. The elevator stops once going up and once going down.
+
+Q7. What is the difference between the Elevator status and direction?
+    Direction = which way it is heading (UP / DOWN / IDLE).
+    Status = what it is doing (IDLE / MOVING / STOPPED / MAINTENANCE).
+
+Q8. Why is a hall request with direction IDLE rejected?
+    A hall button is only UP or DOWN. IDLE would have no meaning.
+
+Q9. Why is the direction set as soon as a request arrives, and not on the next step?
+    The selection strategy looks at the direction to see who is "coming".
+    If a lift that already has stops still said IDLE, a second call could be given
+    to a lift that is in fact busy.
+
+Q10. LOOK or SCAN: which would you choose and why?
+    LOOK by default: it never travels to an empty end of the building.
+    SCAN when predictable sweeps matter. Neither starves a floor:
+    every floor is reached within one sweep in each direction.
+
+Q11. Can an elevator get stuck?
+    No. If stops remain, one of three things is true: a stop is here (stop),
+    a stop is ahead (move), or all stops are behind (turn around, then move).
+    This was also checked with a randomised test of 40,000 runs.
+
+Q12. How do you add a new algorithm?
+    Implement ElevatorMovementStrategy (or ElevatorSelectionStrategy) and pass it
+    to the ElevatorScheduler constructor. No other class changes.
+
+Q13. How would you add weight or person capacity?
+    Add capacity and currentLoad to Elevator. The selection strategy skips full lifts
+    for hall calls, and the controller does not stop for a hall request when full.
+
+Q14. How would you make it thread safe?
+    Option 1: lock inside each controller (addRequest and step use the same lock).
+    Option 2 (cleaner): each controller owns a single thread and a blocking queue.
+    The scheduler only puts requests on the queue; the controller thread takes them
+    and also runs step() on a timer. Then the stop sets are touched by ONE thread.
+    The selection strategy reads other elevators' state, so those fields would be volatile
+    or read through a snapshot.
+
+Q15. How would you add an emergency or fire mode?
+    Add EMERGENCY to ElevatorStatus. The controller clears both stop sets, adds the
+    ground floor, ignores new requests, and opens the door on arrival.
+
+Q16. How would you handle an elevator that fails with people waiting?
+    Take its pending hall stops and give them to the scheduler again so another
+    elevator is chosen. Today startMaintenance() refuses when stops are pending.
+
+Q17. What is the time complexity?
+    addRequest: O(1). LOOK check: O(p) for p pending stops. Selection: O(e) for e elevators.
+
+Q18. Why is the Door a class and not just an enum inside Elevator?
+    Because it has behaviour (open, close) that can grow: obstruction sensor,
+    auto-close timer. The enum DoorStatus stays small.
+
+Q19. How would a display panel show the floor number?
+    Add an observer (ElevatorListener) that the controller calls whenever the floor
+    or direction changes. Panels register themselves.
+
+Q20. How would you test it?
+    Unit test the controller with a fake movement strategy, test each strategy alone
+    (pass floors, get true or false), and run random request sequences checking that
+    all stops are served and the elevator becomes IDLE.
+
+
+====================================================================
+12. WHAT THE CODE DOES NOT DO
+====================================================================
+- Not thread safe.
+- No weight or person limit.
+- No emergency or fire mode, no door sensor, no door timer.
+- Time is simulated: step() must be called by someone (the demo uses runUntilIdle()).
+- A hall button UP on the top floor, or DOWN on the ground floor, is not rejected
+  (a real panel has no such button).
+- The selection strategy uses only distance and direction. It ignores how many stops
+  an elevator already has.
+- Pending stops are not handed to another elevator when one goes into maintenance
+  (maintenance is refused instead).
+- No display panels, no logs, no statistics.
+
+
+====================================================================
+13. RAPID REVISION
+====================================================================
+  Request   : hall (floor + UP/DOWN) or car (floor only)
+  Scheduler : checks floor -> asks SelectionStrategy -> gives request to one controller
+  Controller: upStops + downStops, step() = STOP, MOVE or TURN AROUND
+  Movement  : LOOK = turn when nothing ahead, SCAN = turn at the building end
+  Selection : nearest elevator that is idle or already coming this way
+  Remember  : requestElevator() only RECORDS the stop. step() / runUntilIdle() MOVES.

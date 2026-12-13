@@ -1,0 +1,277 @@
+SPLITWISE - LOW LEVEL DESIGN (explained simply)
+===============================================
+
+Contents
+  1. Problem statement
+  2. Clarifying questions and our assumptions
+  3. Requirements (functional, non functional, out of scope)
+  4. Core workflows (add expense, settle up)
+  5. How to find the entities (the thinking, step by step)
+  6. Entities and what each one owns
+  7. Relationships
+  8. The balance question (store or calculate?)
+  9. Design patterns used
+ 10. Worked example with numbers
+ 11. Interview questions and answers
+ 12. What the code does NOT do
+ 13. Rapid revision
+
+
+====================================================================
+1. PROBLEM STATEMENT
+====================================================================
+Friends share expenses on a trip. Rahul pays Rs 1200 for dinner, shared
+equally by Rahul, Ayush, Priya and Neha. Each share is Rs 300.
+  - Rahul paid 1200 but his own share is 300.
+  - Ayush, Priya and Neha each owe Rahul 300.
+The system must record expenses and always answer: "who owes whom, how much?"
+
+
+====================================================================
+2. CLARIFYING QUESTIONS (ask these first) AND OUR ASSUMPTIONS
+====================================================================
+Q1. Can an expense be outside a group (just between friends)?
+    Assumed: yes. groupId is optional.
+Q2. Can only one person pay an expense?
+    Assumed: yes, one payer per expense. (Extension: several payers.)
+Q3. Which split types?
+    Assumed: EQUAL, EXACT, PERCENTAGE.
+Q4. One currency?
+    Assumed: yes, rupees. Money is stored as whole paise in a long
+    (Rs 10.50 = 1050) because double gives errors like 0.1 + 0.2 = 0.30000000000000004.
+Q5. Do expenses get edited or deleted?
+    Assumed: no. History is never changed. (Extension: delete = add a reversing entry.)
+Q6. Do we need login, UI, database?
+    Assumed: no. Everything is in memory, we only design the core objects.
+
+
+====================================================================
+3. REQUIREMENTS
+====================================================================
+Functional
+  FR1  Create users.
+  FR2  Create groups.
+  FR3  Add and remove group members.
+  FR4  Add an expense to a group or between users.
+  FR5  Support three split types: EQUAL, EXACT, PERCENTAGE.
+  FR6  Calculate individual balances ("Ayush owes Rahul 300").
+  FR7  View balances (one user, or a whole group).
+  FR8  Settle up: record a payment from one user to another.
+  FR9  View expense history.
+
+Non functional
+  NFR1 Accuracy     Shares must add up to the total, to the paisa. Rs 100 / 3 must not lose a paisa.
+  NFR2 Concurrency  Two people adding expenses at the same time must not corrupt balances.
+  NFR3 Extensibility A new split type (for example SHARES) = one new class, no change to existing code.
+  NFR4 Consistency  Expense saved and balances updated together, or neither.
+  NFR5 Maintainability Each class has one job.
+
+Out of scope for version 1
+  Login, UI, database, multiple currencies, recurring expenses, receipts,
+  editing/deleting expenses, real payment gateway.
+
+Extensions we DID add because they are common follow-up questions
+  Simplify debts (fewest payments), notifications (observer).
+
+
+====================================================================
+4. CORE WORKFLOWS
+====================================================================
+ADD AN EXPENSE
+  1. Validate        amount > 0, at least one participant, no duplicates,
+                     everybody is a member of the group (if a group is given).
+  2. Split           ask the SplitStrategy for the split type to produce one
+                     ExpenseSplit per participant. It rejects bad input
+                     (percentages not 100, exact amounts not equal to total).
+  3. Save            store the Expense (and add it to the Group's history).
+  4. Update balances for every participant: they owe the payer their share.
+  5. Notify          tell observers (console now, email/push later).
+
+SETTLE UP
+  1. Validate        amount > 0, payer is not the receiver.
+  2. Save            create a NEW Settlement record (never edit old expenses).
+  3. Update balances paying someone reduces what you owe them.
+  4. Notify.
+
+REMOVE A MEMBER
+  Allowed only when that person has no unsettled balance in the group,
+  otherwise their debts would belong to nobody.
+
+
+====================================================================
+5. HOW TO FIND THE ENTITIES (the thinking, step by step)
+====================================================================
+Do NOT start from "which nouns do I see". Start from the workflows and ask:
+
+  Question                                  -> Answer
+  ----------------------------------------------------------------
+  Who takes part?                           -> User
+  Who belongs together?                     -> Group
+  What happened (money was spent)?          -> Expense
+  Who owes how much from that expense?      -> ExpenseSplit  (one per person)
+  How is the total divided?                 -> SplitType (enum) + SplitStrategy (behaviour)
+  What happens when someone pays back?      -> Settlement
+  Who owes whom right now?                  -> Balance
+
+The key trick, using Rahul pays Rs 1000 for Rahul, Ayush, Priya:
+  Rahul paid 1000.  Shares are Rahul 500, Ayush 300, Priya 200.
+  - "paid by" belongs to the WHOLE expense, so it lives in Expense (once).
+  - "share" is different for every person, so each person gets an ExpenseSplit.
+  Expense does NOT hold a plain List<User>, because a list of users cannot
+  say how much each one owes.
+
+
+====================================================================
+6. ENTITIES AND WHAT EACH ONE OWNS
+====================================================================
+Enums
+  SplitType         EQUAL, EXACT, PERCENTAGE
+  SettlementStatus  PENDING, COMPLETED, FAILED   (v1 always COMPLETED)
+
+Models (data only)
+  User            id, name, email
+  Group           id, name, members, expenses
+  Expense         id, description, totalAmount, paidBy, splits, splitType, groupId, createdAt
+  ExpenseSplit    user, amount                  <- one person's share
+  Settlement      id, paidBy, paidTo, amount, groupId, status, createdAt
+  Balance         fromUser, toUser, amount      <- "fromUser owes toUser" (read model)
+  SuggestedPayment from, to, amount             <- output of debt simplification
+
+Services (behaviour)
+  SplitStrategy (interface)  EqualSplitStrategy, ExactSplitStrategy, PercentageSplitStrategy
+  SplitStrategyFactory       SplitType -> strategy
+  BalanceSheet               the pairwise "who owes whom" ledger
+  DebtSimplifier             fewest payments to clear a BalanceSheet
+  ExpenseObserver (interface) ConsoleNotifier
+  SplitwiseService           facade: the one class the outside world calls
+  Money                      rupees <-> paise helpers
+
+
+====================================================================
+7. RELATIONSHIPS
+====================================================================
+  User  <-> Group          many to many   (a user can be in many groups)
+  Group  -> Expense        one to many
+  Expense -> ExpenseSplit  one to many    (Expense OWNS its splits; they do not exist alone)
+  ExpenseSplit -> User     many to one
+  Expense -> User (payer)  many to one
+  Settlement -> User x2    paidBy and paidTo
+  Expense / Settlement -> Group   optional (null = between friends)
+
+Ownership rule of thumb: the one who is born with it and dies with it owns it.
+An ExpenseSplit means nothing without its Expense, so Expense owns it.
+
+
+====================================================================
+8. THE BALANCE QUESTION: STORE OR CALCULATE?
+====================================================================
+Option A  Calculate from all expenses + settlements on every request.
+          No duplicate data, but slow when history is long.
+Option B  Keep a Balance ledger and update it on every event.
+          Fast reads, but every write must update it correctly.
+
+We chose B (BalanceSheet) and keep the history as the source of truth:
+  - Expenses and Settlements are never edited. They are the evidence.
+  - Balances are a fast summary of that history.
+
+How BalanceSheet stores it
+  Only the NET amount per pair of users.
+  balance(a, b) > 0 means b owes a.   balance(b, a) is always the negative.
+  "Ayush owes Rahul 300" and later "Rahul owes Ayush 100" collapse into
+  "Ayush owes Rahul 200". Settling up is just an entry in the opposite direction.
+
+Net position of a person = sum of their row = (total paid) - (total share).
+  Positive: should receive.  Negative: should pay.  Everyone's nets add to 0.
+
+There is one overall sheet plus one sheet per group, so the home screen
+and the group screen both answer fast.
+
+
+====================================================================
+9. DESIGN PATTERNS USED (only where they solve a real problem)
+====================================================================
+Strategy   Three ways to split = three classes behind SplitStrategy.
+           Adding SHARES or ADJUSTMENT means one new class + one line in the factory.
+Factory    SplitStrategyFactory picks the strategy for a SplitType.
+Facade     SplitwiseService is the single entry point.
+Observer   ExpenseObserver lets us add email/push without touching the core.
+SOLID      S: each class one job.  O: new split type without editing old code.
+           D: the service depends on the SplitStrategy interface.
+
+
+====================================================================
+10. WORKED EXAMPLE WITH NUMBERS
+====================================================================
+(a) Rahul, Ayush, Priya. Three expenses:
+    1. Rahul pays 900, equal among Rahul, Ayush, Priya  (300 each)
+    2. Ayush pays 600, equal among Ayush, Priya          (300 each)
+    3. Priya pays 300, equal among Priya, Rahul          (150 each)
+
+    Net = paid - share
+      Rahul : 900 - (300 + 150)       = +450
+      Ayush : 600 - (300 + 300)       =    0
+      Priya : 300 - (300 + 300 + 150) = -450
+    Sum = 0. Simplified: Priya pays Rahul 450. One payment instead of several.
+
+(b) Rs 100 split equally among 3: 33.34, 33.33, 33.33. The leftover paisa goes
+    to the first person so the total is exactly 100.00.
+
+(c) Percentage 33.33 / 33.33 / 33.34 of Rs 100: each share is rounded, any
+    1-2 paisa difference is added to the first person so shares add to the total.
+
+
+====================================================================
+11. INTERVIEW QUESTIONS AND ANSWERS
+====================================================================
+Q. Why does Expense hold ExpenseSplits instead of a List<User>?
+A. Each person owes a different amount. A user list cannot carry that.
+
+Q. Why is paidBy in Expense and not in every ExpenseSplit?
+A. The payer belongs to the whole transaction. Repeating it is redundant
+   and can become inconsistent.
+
+Q. Why a separate Settlement instead of editing the expense?
+A. An expense is history of what happened. Paying back is a new event.
+
+Q. Why not double or BigDecimal?
+A. double gives rounding errors. We use long paise, which is exact and simple.
+   BigDecimal is also fine, but the same leftover-paisa rule is still needed.
+
+Q. How do you add a new split type?
+A. New class implementing SplitStrategy, new enum value, one line in the factory.
+
+Q. How do you handle two people adding expenses at the same time?
+A. Version 1: the service methods are synchronized (one lock). Better: one lock
+   per group (and lock two users in a fixed order, smaller id first, to avoid
+   deadlock for settle-ups), or a database transaction.
+
+Q. Is the debt simplification optimal?
+A. Greedy (biggest debtor pays biggest creditor) gives at most n-1 payments and
+   is what apps use. The true minimum is NP-hard (it is a subset-sum style problem).
+
+Q. How would you support deleting an expense?
+A. Mark it deleted and apply the reverse of its splits to the BalanceSheet
+   (do not rewrite history).
+
+
+====================================================================
+12. WHAT THE CODE DOES NOT DO
+====================================================================
+  - No database, no persistence, no login, no UI.
+  - One payer per expense.
+  - One currency.
+  - No edit/delete of expenses.
+  - Settlement is instant (status always COMPLETED).
+  - A single lock for everything (correct but not the fastest).
+  - removeMember refuses when balances exist (it does not transfer debts).
+
+
+====================================================================
+13. RAPID REVISION
+====================================================================
+  Flow     validate -> split (strategy) -> save expense -> update balances -> notify
+  Model    User, Group, Expense, ExpenseSplit, Settlement, Balance
+  Key idea payer in Expense, share in ExpenseSplit, history never edited
+  Balance  net per pair; positive = they owe me
+  Money    long paise, leftover paisa to the first person
+  Patterns Strategy, Factory, Facade, Observer

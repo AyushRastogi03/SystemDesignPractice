@@ -209,3 +209,84 @@ classDiagram
         +send()
     }
 ```
+
+## 3. Design patterns used
+
+This design uses the most patterns of all the case studies, because it has real extension points: several payment methods, refund rules, notification channels and a lock store that may move to Redis.
+
+| Pattern | Where in the code | Why it is there |
+|---|---|---|
+| **Strategy (payment)** | `PaymentStrategy` with `UpiPayment`, `CreditCardPayment`, `DebitCardPayment` | Each method pays, checks status and refunds in its own class but is used in exactly the same way. |
+| **Factory (registry style)** | `PaymentStrategyFactory` | Built from a list of strategies and looked up by `PaymentMethod`. A new method is registered here with no change to the booking flow. |
+| **Template Method (light)** | `SimulatedPayment` (base of the three payment classes) | Fixed flow: remember each `paymentId` so a retry never charges twice. The hook `outcome()` is overridden by the demo to simulate a declined card. |
+| **Strategy (refund rules)** | `CancellationPolicy` with `TimeBasedCancellationPolicy` | Refund rules can differ per theatre or offer. Plug in another policy without editing `BookingService`. |
+| **Strategy (pluggable provider)** | `SeatLockProvider` with `InMemorySeatLockProvider` | The only place that changes seat state. Swap for a database or Redis version to run several app instances. |
+| **Observer** | `BookingObserver` with `NotificationService` | `BookingService` publishes events (CONFIRMED, PAYMENT_FAILED, CANCELLED, EXPIRED_AFTER_PAYMENT) and does not know who listens. One failing observer cannot undo a booking. |
+| **Strategy (channels)** | `NotificationChannel` with `EmailChannel`, `SmsChannel` | `NotificationService` sends the same message on every channel. WhatsApp later is one new class added to the list. |
+| **Facade** | `BookingService` (booking flow) and `CatalogService` (browsing) | The outside world calls these. They coordinate lock, payment, policy and observers. |
+| **State (enum based)** | `Booking` with `BookingStatus` | PENDING to CONFIRMED to CANCELLED, or PENDING to FAILED or EXPIRED. Transitions happen only inside `synchronized(booking)`. |
+
+How the pieces connect:
+
+```mermaid
+classDiagram
+    direction LR
+    class BookingService {
+        <<facade>>
+    }
+    class PaymentStrategyFactory
+    class PaymentStrategy {
+        <<interface>>
+    }
+    class SimulatedPayment {
+        <<abstract>>
+    }
+    class UpiPayment
+    class CreditCardPayment
+    class DebitCardPayment
+    class CancellationPolicy {
+        <<interface>>
+    }
+    class TimeBasedCancellationPolicy
+    class SeatLockProvider {
+        <<interface>>
+    }
+    class InMemorySeatLockProvider
+    class BookingObserver {
+        <<interface>>
+    }
+    class NotificationService
+    class NotificationChannel {
+        <<interface>>
+    }
+    class EmailChannel
+    class SmsChannel
+    BookingService --> PaymentStrategyFactory : pick payment
+    PaymentStrategyFactory --> PaymentStrategy : returns
+    PaymentStrategy <|.. SimulatedPayment
+    SimulatedPayment <|-- UpiPayment
+    SimulatedPayment <|-- CreditCardPayment
+    SimulatedPayment <|-- DebitCardPayment
+    BookingService --> CancellationPolicy : refund amount
+    CancellationPolicy <|.. TimeBasedCancellationPolicy
+    BookingService --> SeatLockProvider : hold / confirm / release
+    SeatLockProvider <|.. InMemorySeatLockProvider
+    BookingService --> BookingObserver : publishes events
+    BookingObserver <|.. NotificationService
+    NotificationService --> NotificationChannel : sends on each
+    NotificationChannel <|.. EmailChannel
+    NotificationChannel <|.. SmsChannel
+```
+
+**Other ideas used (not named patterns):**
+
+- **Idempotency key:** `paymentId` is sent with every payment, refund and status check, so a retry is safe.
+- **Per-show locking:** `InMemorySeatLockProvider` locks one show at a time, so two shows never wait for each other.
+- **Lock with expiry:** a seat is held for 5 minutes, then `MaintenanceScheduler` (a background job) expires abandoned bookings and reconciles unanswered payments.
+- **Injected `Clock`:** time is passed in, so the demo and tests can move time forward.
+
+**Deliberately not used:**
+
+- **Singleton:** services are created once in `BookMyShowNewMain` and passed in.
+- **Builder:** constructors validate their input and are short enough.
+- **State as classes:** an enum plus a lock is enough for five booking states.
